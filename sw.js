@@ -1,9 +1,9 @@
 // Keeps the whole app on the phone so it opens with no signal.
 // VERSION is filled in by desk/build_vellum_live.py whenever a file changes.
-const VERSION = 'f0fb5772e5';
+const VERSION = '21e943c5c1';
 const PREFIX = 'asbuilt-next-';  // the swap changes this to the live app's 'asbuilt-app-'
 const NAME = PREFIX + VERSION;
-const FILES = ['./', 'style.css', 'config.js', 'core.js', 'walk.js', 'team.js', 'online.js', 'invite.js', 'motion.js', 'native.js', 'house.js', 'stage.js', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png', 'sample.json', 'inter-tight.woff2', 'jetbrains-mono.woff2'];
+const FILES = ['./', 'style.css', 'config.js', 'core.js', 'walk.js', 'team.js', 'desk.js', 'online.js', 'invite.js', 'motion.js', 'native.js', 'house.js', 'stage.js', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png', 'sample.json', 'inter-tight.woff2', 'jetbrains-mono.woff2'];
 
 self.addEventListener('install', e => {
   // all or nothing: if one file fails, the old version stays in charge

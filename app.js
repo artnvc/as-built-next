@@ -1,5 +1,5 @@
 // Vellum's screens on the live app's engine. The rules live in core.js, the walking route in walk.js, sharing in team.js and
-// online.js: those four are the live app's own files, unchanged. house.js draws, stage.js moves, invite.js does short codes.
+// online.js, and the line to the laptop in desk.js: those five are the live app's own files, unchanged. house.js draws, stage.js moves, invite.js does short codes.
 // The actions here have the same names and do the same things as the live app's, so the same taps give the same laptop file.
 import * as c from './core.js';
 import * as w from './walk.js';
@@ -7,6 +7,7 @@ import * as t from './team.js';
 import * as h from './house.js';
 import * as g from './stage.js';
 import * as inv from './invite.js';
+import { Desk, AWAKE } from './desk.js';
 import { HOST, connect } from './online.js';
 import { feel, tick, onLaser, laserKey } from './native.js';
 import { KEY } from './config.js';
@@ -53,8 +54,8 @@ function startTeam(floor, saved) {
     connect, state: floor, saved, me: { id: phoneId(), name: user()?.name || 'Someone' },
     hold: () => (undo && undo.uid === mine.state?.uid && Date.now() < undo.until ? [undo.res, undo.added] : []),
     on: {
-      change() { if (team !== mine) return; if (state && mine.state?.uid === state.uid) state = mine.state; refresh(); },
-      save: () => { if (team === mine && mine.state && !mine.closed) { put(FLOOR + mine.state.uid, mine.state); put(TEAM + mine.state.uid, saved); } },
+      change() { if (team !== mine) return; if (state && mine.state?.uid === state.uid) state = mine.state; if (saved.solo) company(mine); refresh(); },
+      save: () => { if (team === mine && mine.state && !mine.closed) { put(FLOOR + mine.state.uid, mine.state); put(TEAM + mine.state.uid, saved); desk?.kick(); } },
       floor(msg) {
         const have = read(FLOOR + msg.floor), s = c.openOnPhone(have, msg).state;
         put(FLOOR + s.uid, s); put(TEAM + s.uid, saved);
@@ -81,8 +82,66 @@ function openTeam() {
   }
   if (saved) team = startTeam(state, saved);
 }
+// A floor can be on the server just for the laptop, with nobody else on it (solo). Then there are no rooms to claim. The moment someone else
+// turns up, it's an ordinary shared floor, and the room being measured right now is claimed so nobody has to stop.
+const crew = () => (team && !team.saved.solo ? team : null);
+function company(mine) {
+  if (mine.joining || !Object.keys(mine.saved.people).some(k => k !== mine.me.id)) return;
+  mine.joining = true;
+  const end = () => { mine.saved.solo = false; mine.on.save(); if (team === mine) { say('Someone else is here now. Claim a room before you measure in it.'); refresh(); } };
+  if (state === mine.state && (measuring() || pop?.name === 'add')) mine.claim(ui.room || null).then(end); else end();
+}
+
+/* ================= the laptop: one link for the whole phone. "Done, send to laptop" leaves word there, and the helper does the rest ================= */
+let desk = null;
+const DESK = KEY + 'desk';
+function startDesk(saved) {
+  const mine = new Desk({
+    connect, saved, me: { id: phoneId(), name: user()?.name || 'Someone' },
+    on: {
+      change() { if (desk === mine && !measuring()) refresh(); },
+      save() { if (desk === mine && saved.ok) put(DESK, saved); },
+      linked() { if (desk !== mine) return; feel('claim'); say('Linked to your laptop'); if (pop?.name === 'link') openPop(pop.back === 'laptop' && state ? 'laptop' : 'link'); else refresh(); },
+      wrong() { if (desk !== mine) return; desk = null; if (pop?.name === 'link') { pop.asked = 0; pop.err = 'That code is for a floor, not your laptop. Use Join for it.'; refresh(); } },
+      has: id => !!read(FLOOR + id),
+      floor(v, plan) {
+        const at = team?.state?.uid === v.floor;
+        if (plan && !read(FLOOR + v.floor)) {
+          const s = c.openOnPhone(null, plan).state;
+          s.received = plan.received || [];
+          put(FLOOR + v.floor, s);
+          if (!read(FLOOR + v.floor)) return false;  // the phone is full: don't pretend it's here
+          if (ui.screen === 'home') say(`${s.name} is here from your laptop`);
+        }
+        if (!at && !read(TEAM + v.floor)) { put(TEAM + v.floor, { code: v.code, solo: true }); if (state?.uid === v.floor) openTeam(); }
+        return true;
+      },
+      got(v) {
+        const open = state?.uid === v.floor, s = open ? state : read(FLOOR + v.floor);
+        if (!s) return;
+        const ids = new Set(v.ids || []), more = ['readings', 'results', 'temp_shots', 'flags'].flatMap(k => Object.keys(s[k])).filter(i => ids.has(i.slice(0, 10)) && !s.received.includes(i));
+        if (more.length) { s.received = [...s.received, ...more].sort(); put(FLOOR + s.uid, s); }
+      },
+      ready(id) {
+        const live = team?.state?.uid === id, s = live ? team.state : read(FLOOR + id), v = live ? team.saved : read(TEAM + id);
+        if (!s || v?.plan == null) return null;
+        const all = ['readings', 'results', 'temp_shots'].flatMap(k => Object.keys(s[k])), sent = new Set(live ? team.sent : v.sent || []);
+        return all.every(i => sent.has(i)) && !(live && team.waiting().length) ? all.length : null;
+      },
+    },
+  });
+  return mine;
+}
+const linked = () => !!desk?.saved.ok;
+function sendDone() {
+  undo = null;
+  if (!team) { const saved = { code: t.newCode(), solo: true }; put(TEAM + state.uid, saved); team = startTeam(state, saved); }
+  desk.ask(state.uid, state.name, team.saved.code, user()?.name || 'Someone'); team.kick(0); openPop('laptop');
+}
+const awake = () => { const a = desk.ago(); return a == null ? 'Not heard from yet' : a < AWAKE ? 'On now' : `Last on ${ago(a)}`; };
+
 const blocked = room => { const l = team?.lockOf(room); return l && !team.has_room(room) ? l : null; };  // who else has this room, or null
-const mine = room => !team || team.has_room(room);  // anyone can look at a room, but only its owner measures in it
+const mine = room => !crew() || team.has_room(room);  // anyone can look at a room, but only its owner measures in it
 async function claim(room, then) {
   if (mine(room)) { team?.stay(room); return then(); }
   if (claiming !== undefined) return;
@@ -98,7 +157,7 @@ async function claim(room, then) {
 }
 const FULL = `You have ${t.MOST} rooms, which is the most. Sync, or let go of one first.`;
 const full = () => team.rooms().length >= t.MOST;
-const doneRooms = () => (team ? team.rooms().filter(r => team.done(r)) : []);
+const doneRooms = () => (crew() ? team.rooms().filter(r => team.done(r)) : []);
 const and = l => (l.length < 2 ? l.join('') : `${l.slice(0, -1).join(', ')} and ${l[l.length - 1]}`);
 const clockTime = at => { const x = new Date(at - (team?.saved.skew || 0)), day = x.toDateString() === new Date().toDateString() ? '' : x.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', '; return day + x.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
 const measuring = () => ['shot', 'rate'].includes(ui.screen);
@@ -223,19 +282,19 @@ const views = {
     return top('', big, small, `<span class="code">${left ? `${left} left` : 'Done'}</span>`)
       + `<div class="pbar" role="img" aria-label="${all.filter(r => !c.shotsToAsk(state, r, results).length).length} of ${all.length} places measured">${all.map(r => { const f = facts(r); return `<i class="${f.lock || f.did && f.left ? 'c' : f.left ? '' : 'd'}"${f.lock ? ` style="background:var(--${f.lock.quiet ? 'quiet' : hue(f.lock.who)})"` : ''}></i>`; }).join('')}</div>`
       + callerCard() + askCard()
-      + (taken ? cta('claims', "See who's where") : to === undefined ? cta('send', 'Send to laptop') : cta('room', (started ? 'Keep going' : to ? `Go to ${esc(roomName(to))}` : 'Go outside') + ICON.go, '', `data-id="${esc(to || '')}"`))
-      + `<div id="below">${team ? (([a, b, hot]) => card(`<span class="stack">${mineAv(30)}${team.others().slice(0, 2).map(p => av(p.name, p.ago > t.STALE ? 'quiet' : hue(p.who), 30)).join('')}</span>`, a, b, btn('sync', 'Sync', hot ? 'pillb main' : 'pillb')))(syncWords()) : ''}
+      + (taken ? cta('claims', "See who's where") : to === undefined ? cta('done', 'Done, send to laptop') : cta('room', (started ? 'Keep going' : to ? `Go to ${esc(roomName(to))}` : 'Go outside') + ICON.go, '', `data-id="${esc(to || '')}"`))
+      + `<div id="below">${crew() ? (([a, b, hot]) => card(`<span class="stack">${mineAv(30)}${team.others().slice(0, 2).map(p => av(p.name, p.ago > t.STALE ? 'quiet' : hue(p.who), 30)).join('')}</span>`, a, b, btn('sync', 'Sync', hot ? 'pillb main' : 'pillb')))(syncWords()) : ''}
         ${n ? card(bang, esc(roomName(fix)), `${plural(n, 'number')} to recheck`, btn('list', 'Go', 'pillb', `data-room="${esc(fix || '')}"`)) : ''}
-        ${team ? `<p class="under">${team.rooms().length} of ${t.MOST} rooms claimed. ${team.up ? full() ? 'Sync or let go of one to claim another.' : 'Losing signal soon? Claim the next few on the Rooms page.' : 'No signal, so no new rooms. The ones you have stay yours.'}</p>` : ''}
+        ${crew() ? `<p class="under">${team.rooms().length} of ${t.MOST} rooms claimed. ${team.up ? full() ? 'Sync or let go of one to claim another.' : 'Losing signal soon? Claim the next few on the Rooms page.' : 'No signal, so no new rooms. The ones you have stay yours.'}</p>` : ''}
         <div class="list">${all.map(roomRow).join('')}</div>
-        ${links(to === undefined && !taken ? '' : link('send', `Send to laptop${unsent ? ` (${unsent} not confirmed)` : ''}`), HOST ? link('share', team ? `People (${team.others().length + 1})` : 'Share') : '', link('settings', 'Settings'))}</div>`;
+        ${links(to === undefined && !taken ? '' : link('laptop', `Send to laptop${unsent && !crew() ? ` (${unsent} not confirmed)` : ''}`), HOST ? link('share', crew() ? `People (${team.others().length + 1})` : 'Share') : '', link('settings', 'Settings'))}</div>`;
   },
 
   // One room: where to start, how far along you are, or that it's done.
   room() {
     const r = ui.room || null, f = facts(r), { results, left: n, lock } = f, all = shown(r, results), code = `${roomNo(r)} · ${statusOf(f)}`, name = esc(roomName(r)), x = shut('floor', 'Back to the floor');
     if (lock) return lockedRoom(r, lock, f, all);
-    const more = link('list', 'All readings', 'data-room=""'), drop = team && mine(r) && n ? link('letgo', 'Let go') : '', keep = team && mine(r), steps = bar(all, results, asks(r, results)[0], r);
+    const more = link('list', 'All readings', 'data-room=""'), drop = crew() && mine(r) && n ? link('letgo', 'Let go') : '', keep = crew() && mine(r), steps = bar(all, results, asks(r, results)[0], r);
     if (!n) {
       const bad = r ? c.troubles(state, r, results) : [], low = recheck(r, results).length, to = next(r), skips = all.filter(m => results[m].value_in == null).length;
       const text = bad.length ? (bad[0].kind === 'leaning' ? `Corners look ${c.fmt(bad[0].gap)} out of square.` : `Walls are ${c.fmt(bad[0].gap)} apart.`) : skips ? `${plural(all.length - skips, 'reading')} taken, ${skips} skipped.` : r ? `All ${all.length} readings in. Walls add up.` : `${plural(all.length, 'reading')} in.`;
@@ -244,7 +303,7 @@ const views = {
         + (to !== undefined ? card(`<span class="n">${roomNo(to)}</span>`, `Next: ${esc(roomName(to))}, ${plural(c.shotsToAsk(state, to, results).length, 'reading')}`, `${team?.has_room(to) ? 'Yours already. ' : ''}${esc(wayText(r, to))}`)
           + (keep ? cta('syncnext', `Sync and go ${to ? `to ${esc(roomName(to))}` : 'outside'}`) + cta('nextroom', `Go ${to ? `to ${esc(roomName(to))}` : 'outside'}, sync later`, 'ghost next') : cta('nextroom', `Go to ${esc(to ? roomName(to) : 'the outside')}` + ICON.go))
           : keep ? cta('sync', 'Sync') + cta('floor', 'See the floor', 'ghost next') : cta('floor', 'See the floor'))
-        + links(more, link('send', 'Back up to laptop'));
+        + links(more, link('laptop', 'Send to laptop'));
     }
     const foot = team && !mine(r) ? '<p class="under">Claiming needs signal once. After that it stays yours offline.</p>' : '';
     if (begun(r, results) || (f.did && !r)) return top(code, name, `${f.did} done, ${n} to go.`, x) + steps + callerCard() + askCard() + claimBtn(r, 'Next reading') + foot + links(more, drop);
@@ -363,7 +422,7 @@ function paintPlan() {
   const px = g.inch();  // inches per dot on the glass, so lines and gaps look the same size at any zoom
 
   // ---- rooms ----
-  fill($('fills'), order.map(x => { const l = blocked(x), own = team?.has_room(x), q = l ? [l.quiet ? 'quiet' : hue(l.who), .14] : x === r ? ['acc', own || !team ? .13 : .08] : own ? ['acc', .1] : null; return q ? `<path fill="var(--${q[0]})" fill-opacity="${q[1]}" d="${h.poly(house.rooms[x])}"/>` : ''; }).join(''));
+  fill($('fills'), order.map(x => { const l = blocked(x), own = team?.has_room(x), q = l ? [l.quiet ? 'quiet' : hue(l.who), .14] : x === r ? ['acc', own || !crew() ? .13 : .08] : own ? ['acc', .1] : null; return q ? `<path fill="var(--${q[0]})" fill-opacity="${q[1]}" d="${h.poly(house.rooms[x])}"/>` : ''; }).join(''));
   fill($('unm'), at === 'floor' ? order.filter(x => !begun(x, results) && c.shotsToAsk(state, x, results).length).map(x => `<path class="thin" stroke-dasharray="5 4" d="${h.poly(h.inset(house.rooms[x], Math.min(4, 5 * px)))}"/>`).join('') : '');
   g.labels('rooms', order.map(x => {
     const f = facts(x), name = esc(roomName(x)), xs = house.rooms[x].map(q => q[0]), slim = (Math.max(...xs) - Math.min(...xs)) / px < 84, who = f.lock ? `<span class="who">${lockAv(f.lock)}${slim ? '' : `<span>${f.lock.quiet ? 'Went quiet' : 'Measuring'}</span>`}</span>` : f.own ? `<span class="who">${mineAv(22)}${slim ? '' : '<span>You</span>'}</span>` : '';
@@ -431,7 +490,7 @@ g.onTap(p => {
 // Take or drop a room without going in.
 function rowBtn(r, left) {
   const at = `data-room="${esc(r || '')}" aria-label="`, name = esc(roomName(r));
-  if (!team) return '';
+  if (!crew()) return '';
   if (team.has_room(r)) return btn('letgo', 'Let go', 'pillb', `${at}Let go of ${name}"`);
   if (blocked(r) || !left) return '';
   return claiming === r ? btn('no', spin, 'pillb', 'disabled') : team.up && !full() || team.kept(r) ? btn('hold', 'Claim', 'pillb', `${at}Claim ${name}"`) : '';
@@ -440,9 +499,9 @@ function paintRooms() {
   const all = places(), done = all.filter(r => !c.shotsToAsk(state, r).length).length, own = team?.rooms() || [], where = l => (l.length ? and(l.map(x => esc(roomName(x)))) : 'No room');
   const person = (a, name, small, live) => `<div class="person">${a}<b>${esc(name)}</b><small>${live ? '<span class="live"></span>' : ''}${small}</small></div>`;
   fill($('rooms'), `<h2>Rooms</h2><p class="sub">${esc(state.name)} · ${done} of ${all.length} measured</p>
-    ${team ? `<div class="people">${person(mineAv(28), 'You', where(own), team.up)}${team.others().map(p => person(av(p.name, p.ago > t.STALE ? 'quiet' : hue(p.who), 28), p.name, `${where(p.rooms)}, ${p.ago > t.STALE ? 'went quiet' : ago(p.ago)}`, p.ago < 4 * 60000)).join('')}</div>` : ''}
-    ${HOST ? `<div class="shr">${cta('share', team ? 'Add someone' : 'Share this floor', 'ghost')}</div>` : ''}
-    ${team ? `<div class="shr">${card(`<span class="n">${own.length}/${t.MOST}</span>`, `${own.length} of ${t.MOST} rooms claimed`, team.up ? full() ? "That's the most. Sync or let go of one to claim another." : 'Losing signal soon? Claim the next few rooms before you go.' : 'No signal, so no new rooms. The ones you have stay yours.')}</div>` : ''}
+    ${crew() ? `<div class="people">${person(mineAv(28), 'You', where(own), team.up)}${team.others().map(p => person(av(p.name, p.ago > t.STALE ? 'quiet' : hue(p.who), 28), p.name, `${where(p.rooms)}, ${p.ago > t.STALE ? 'went quiet' : ago(p.ago)}`, p.ago < 4 * 60000)).join('')}</div>` : ''}
+    ${HOST ? `<div class="shr">${cta('share', crew() ? 'Add someone' : 'Share this floor', 'ghost')}</div>` : ''}
+    ${crew() ? `<div class="shr">${card(`<span class="n">${own.length}/${t.MOST}</span>`, `${own.length} of ${t.MOST} rooms claimed`, team.up ? full() ? "That's the most. Sync or let go of one to claim another." : 'Losing signal soon? Claim the next few rooms before you go.' : 'No signal, so no new rooms. The ones you have stay yours.')}</div>` : ''}
     <div class="sched">${all.map(r => { const f = facts(r); return `<div class="r"><button type="button" class="rm" data-act="room" data-id="${esc(r || '')}"><span class="n">${roomNo(r)}</span><span><b>${esc(roomName(r))}</b><small>${statusOf(f)}${f.left ? ` · ${f.left} left` : ''}${f.fix ? ` · <span class="flagw">${f.fix} to recheck</span>` : ''}</small>${progress(f)}</span></button>${f.lock ? lockAv(f.lock, 28) : rowBtn(r, f.left)}</div>`; }).join('')}</div>
     <div class="titleblock"><div><small>Floor</small><b>${esc(state.name)}</b></div><div><small>File version</small><b>${esc(state.version)}</b></div><div><small>To laptop</small><b>${state.shared ? new Date(state.shared).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : 'Not sent'}</b></div></div>`);
 }
@@ -464,11 +523,13 @@ function paintDoor() {
   const ready = { ready: `<p class="ready ok">${ICON.check}Ready to use with no signal</p>`, checking: '<p class="ready">Saving the app for use with no signal</p>', no: `<p class="ready bad">${ICON.warn}Not saved for offline yet. Open this once with a signal.</p>` }[offline];
   fill($('lpProj'), `<div class="lhead"><span class="code">AS-BUILT</span>${btn('people', mineAv(36), 'me', `aria-label="Who's measuring: ${esc(me.name)}"`)}</div><h1 class="ltitle">Projects</h1><p class="lsub">${plural(fs.length, 'floor')} on this phone · measuring as ${esc(me.name)}</p>${ready}
     ${update ? card('', 'A new version is ready', 'Your numbers stay as they are.', btn('update', 'Update now', 'pillb main')) : ''}
+    ${HOST ? card('', 'Laptop', linked() ? esc(awake()) : 'Link it once, and floors go back and forth by themselves.', btn('link', linked() ? 'Show' : 'Link', 'pillb')) : ''}
+    ${linked() ? Object.entries(desk.saved.offer).filter(([id]) => !read(FLOOR + id)).map(([id, x]) => card('', esc(x.name), 'On your laptop, not on this phone.', btn('fetch', x.want ? 'Getting it' : 'Get it', 'pillb', `data-id="${esc(id)}"`))).join('') : ''}
     <div class="plist">${fs.map(f => {
     const rooms = (c.liveShots(f, null).length ? [null] : []).concat(w.roomIds(f)), results = c.currentResults(f), done = rooms.filter(r => !c.shotsToAsk(f, r, results).length).length, n = c.notSentBack(f).length;
-    return `<div class="prow"><button type="button" class="pmain" data-act="floor" data-id="${esc(f.uid)}"><span class="thumb">${thumbOf(f)}</span><span><b>${esc(f.name)}</b><small>${done} of ${rooms.length} measured${read(TEAM + f.uid) ? ' · shared' : ''}</small>${n ? `<small class="warn">${plural(n, 'reading')} not confirmed by the laptop</small>` : ''}<span class="pp"><i style="width:${Math.round(done / rooms.length * 100)}%"></i></span></span></button>${btn('more', ICON.dots, 'dots', `data-id="${esc(f.uid)}" aria-label="More for ${esc(f.name)}"`)}</div>`;
+    return `<div class="prow"><button type="button" class="pmain" data-act="floor" data-id="${esc(f.uid)}"><span class="thumb">${thumbOf(f)}</span><span><b>${esc(f.name)}</b><small>${done} of ${rooms.length} measured${(x => x && !x.solo)(read(TEAM + f.uid)) ? ' · shared' : ''}</small>${n ? `<small class="warn">${plural(n, 'reading')} not confirmed by the laptop</small>` : ''}<span class="pp"><i style="width:${Math.round(done / rooms.length * 100)}%"></i></span></span></button>${btn('more', ICON.dots, 'dots', `data-id="${esc(f.uid)}" aria-label="More for ${esc(f.name)}"`)}</div>`;
   }).join('')}
-    ${fs.length ? '' : `<div class="empty"><svg width="150" height="118" viewBox="0 0 150 118" fill="none" aria-hidden="true"><path d="M10 10H112V92H10Z" stroke="var(--ink2)" stroke-width="1.5" stroke-dasharray="5 5"/><path d="M10 104H43M79 104H112M10 97v11M112 97v11" stroke="var(--acc)" stroke-width="1.2"/><path d="M6 108l8-8M108 108l8-8" stroke="var(--acc)" stroke-width="1.6"/><text x="61" y="108" text-anchor="middle" style="font:500 12px var(--mono)" fill="var(--acc)">?'-?"</text></svg><h2>No floors on this phone yet</h2><p>Open the file your laptop made, or join a teammate's floor with the code on their phone.</p></div>`}
+    ${fs.length ? '' : `<div class="empty"><svg width="150" height="118" viewBox="0 0 150 118" fill="none" aria-hidden="true"><path d="M10 10H112V92H10Z" stroke="var(--ink2)" stroke-width="1.5" stroke-dasharray="5 5"/><path d="M10 104H43M79 104H112M10 97v11M112 97v11" stroke="var(--acc)" stroke-width="1.2"/><path d="M6 108l8-8M108 108l8-8" stroke="var(--acc)" stroke-width="1.6"/><text x="61" y="108" text-anchor="middle" style="font:500 12px var(--mono)" fill="var(--acc)">?'-?"</text></svg><h2>No floors on this phone yet</h2><p>Link your laptop, open the file it made, or join a teammate's floor with the code on their phone.</p></div>`}
     ${fs.some(f => f.uid === SAMPLE) ? '' : link('sample', 'Try the sample floor')}</div>`);
 }
 
@@ -493,9 +554,32 @@ const pops = {
     return head('Join a floor', 'Enter the short code', 'On the other phone: Share, then Make a short code.') + `<div class="codebox"><input id="short" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-label="Short code, 6 letters and numbers" value="${esc(pop.typed || '')}"><div class="cells" id="cells" aria-hidden="true">${cells(pop.typed || '')}</div></div>${status}` + links(link('longcode', 'I have the full code'));
   },
 
+  // Link this phone to the laptop, once. Works with no floor open, since new floors come from there.
+  link() {
+    if (linked()) return head('Your laptop', desk.up ? 'Linked' : 'No signal', desk.up ? `${esc(awake())}.` : 'Still linked. It catches up later.') + '<p class="body">New floors from the laptop show up on this phone by themselves. Finished floors go back when you tap Done.</p>'
+      + (pop.code ? `<p class="longcode body">${esc(desk.saved.code)}</p>` : '') + '<p class="under">The link code is for another phone, or a new laptop. It opens every floor you put online, so treat it like a password.</p>' + cta('showcode', pop.code ? 'Hide the link code' : 'Show the link code', 'ghost') + cta('x', 'Done', 'next') + links(link('unlink', 'Unlink this phone'));
+    const looking = desk && !desk.closed, none = looking && desk.up && Date.now() - pop.asked > 6000;
+    return head('Your laptop', 'Link your laptop', 'Once for this phone.') + field('Link code', 'deskcode', pop.typed || '', 'autocapitalize="characters" enterkeyhint="go"')
+      + (none ? `<div class="verdict bad">${ICON.warn}No laptop has that code. Check it, and that As-Built Helper says Running.</div>` : looking ? `<div class="verdict">${spin}${desk.up ? 'Looking for your laptop' : 'Waiting for a signal'}</div>` : '<p class="under">On the laptop, double-click As-Built Helper. The code is under Phones. To read it off the screen, press and hold the box and pick Scan Text.</p>') + cta('linkgo', 'Link');
+  },
+
+  // This floor and the laptop: send it, and see that it got there.
+  laptop() {
+    const file = links(link('send', 'Send a file instead')), a = desk?.saved.asks[state.uid], n = Object.keys(state.results).length, left = c.notSentBack(state).length, name = esc(state.name);
+    if (!linked()) return head(name, 'Send to laptop', 'By itself, with no files to move.') + "<p class=\"body\">Link this phone to your laptop once. After that, one tap sends a floor. The laptop can be off. It gets the numbers when it wakes up.</p><p class=\"body\">The floor is scrambled before it leaves this phone. Only your laptop and people with the floor's code can read it.</p>" + cta('link', 'Link your laptop') + cta('send', 'Send a file instead', 'ghost next');
+    const others = crew() ? team.others().filter(p => p.rooms.length).map(p => row(av(p.name, p.ago > t.STALE ? 'quiet' : hue(p.who), 30), esc(`${p.name} still has ${and(p.rooms.map(r => roomName(r)))}`), 'Numbers they have not shared yet come with your next send.')).join('') : '';
+    if (!a || (a.got && left)) return head(name, 'Send to laptop', a ? `${plural(left, 'number')} since the last time.` : `${plural(n, 'number')} measured.`)
+      + `<ul class="list">${row(desk.up ? ICON.check : ICON.warn, desk.up ? `Laptop: ${esc(awake().toLowerCase())}` : 'No signal here', !desk.up ? 'This goes when there is one.' : desk.ago() != null && desk.ago() < AWAKE ? 'It gets this right away.' : 'It gets this when it wakes up.')}${others}</ul>${team ? '' : '<p class="under">This puts the floor on the server, scrambled. To keep it off the internet, send a file instead.</p>'}` + cta('donego', 'Done, send to laptop') + file;
+    const waiting = a.sent ? 0 : team?.unsent(), soon = !a.slow && desk.ago() != null && desk.ago() < AWAKE;
+    return (a.got ? head(name, 'On your laptop', `Saved ${clockTime(a.got.at)}.`) : a.sent ? head(name, 'On the server', soon ? 'Your laptop is getting it.' : 'Waiting for your laptop.') : head(name, desk.up ? 'Sending' : 'No signal', desk.up ? 'Keep the app open.' : 'Not sent yet. Nothing is lost.'))
+      + `<ul class="list">${a.got ? row(a.got.total, a.got.total === 1 ? 'Number saved' : 'Numbers saved', `${a.got.added} new this time. Run abReceive in Rhino.`)
+        : a.sent ? row(soon ? spin : ICON.check, soon ? 'Laptop: on now' : `Laptop: last on ${ago(desk.ago() ?? 0)}`, soon ? 'This takes a few seconds.' : 'It gets this when it wakes up. You can close the app.') : row(waiting || n, 'Saved on this phone', 'It goes by itself once the app is open with a signal.')}${others}</ul>`
+      + (a.got || a.sent ? '' : cta('deskretry', 'Try again', 'ghost')) + cta('x', 'Done', a.got || a.sent ? '' : 'next') + file;
+  },
+
   // Who else is on this floor, and the code to let someone in.
   share() {
-    if (!team) return head(esc(state.name), 'Measure together', 'Each person takes a different room.') + `<p class="body">Claim a room and it's locked for everyone else. That needs a signal. After that you can lose it and keep measuring.</p><p class="body">The floor is scrambled before it leaves this phone. Only people you let in can read it.</p>` + cta('sharego', 'Share this floor');
+    if (!crew()) return head(esc(state.name), 'Measure together', 'Each person takes a different room.') + `<p class="body">Claim a room and it's locked for everyone else. That needs a signal. After that you can lose it and keep measuring.</p><p class="body">The floor is scrambled before it leaves this phone. Only people you let in can read it.</p>` + cta('sharego', 'Share this floor');
     const list = team.others(), n = team.unsent(), i = invite();
     return head(esc(state.name), list.length ? `${list.length + 1} people` : 'Sharing is on', team.up ? (n ? `Sharing ${plural(n, 'number')}` : 'Everything here is shared.') : n ? `No signal. ${plural(n, 'number')} waiting.` : 'No signal. Nothing is waiting.')
       + (caller ? callerCard() : i ? `<div class="bigcode">${i.code.slice(0, 3)}-${i.code.slice(3)}</div><p class="under">One person, once, within 24 hours. Keep the app open, and you'll see when they knock.</p>` + links(link('dropcode', 'Cancel this code'))
@@ -521,12 +605,13 @@ const pops = {
     const opt = (key, list) => [...new Set([...list, c.setting(state, key)])].sort((a, b) => a - b).map(v => `<option value="${v}" ${c.setting(state, key) === v ? 'selected' : ''}>${c.fmt(v)}</option>`).join('');
     const gaps = Object.values(state.results).map(r => r.gap_in).filter(x => x != null && x <= 2).sort((a, b) => a - b), n = c.notSentBack(state).length, sw = (act, on, name) => btn(act, on ? 'On' : 'Off', on ? 'pillb main' : 'pillb', `aria-label="${name}" aria-pressed="${on}"`);
     return head(esc(state.name), 'Settings') + card('', 'Sound', "One for saved, another for a number that looks off. Your phone's silent switch can mute it.", sw('sound', soundOn(), 'Sound')) + card('', 'Turn the plan', 'The wall you face is always at the top.', sw('still', !still(), 'Turn the plan'))
+      + (HOST ? card('', 'Laptop', linked() ? `Linked. ${esc(awake())}.` : 'Link it once, and floors go back and forth by themselves.', btn('link', linked() ? 'Show' : 'Link', 'pillb')) : '')
       + `<label class="fld"><span>Two readings match if they're within</span><select id="set-match_in">${opt('match_in', [0.125, 0.25, 0.375, 0.5, 0.75, 1])}</select></label><p class="under">${gaps.length ? `So far you've measured ${plural(gaps.length, 'thing')} more than once. The repeats were typically ${c.fmt(gaps[Math.floor(gaps.length / 2)])} apart.` : 'Loosen this if old plaster keeps giving slightly different numbers.'}</p>
       <label class="fld"><span>Ask me to measure again when I'm off by more than</span><select id="set-miss_in">${opt('miss_in', [0.5, 1, 2, 3, 6])}</select></label><p class="under">Numbers you already saved don't change.</p>
       <p class="under">${n ? `${plural(n, 'reading')} not confirmed by the laptop yet. They stay on this phone either way.` : 'The laptop has everything.'}${state.shared ? ` Last sent ${esc(new Date(state.shared).toLocaleString())}.` : ''} Floor file version ${esc(state.version)}.</p>` + links(link('remove', 'Remove floor'));
   },
   add() { return head(esc(roomName(ui.room)), 'Add a reading', "For something the list missed. You'll place it in the model later.") + field('What are you measuring?', 'newname', pop.typed || '', 'maxlength="80" placeholder="Like: closet depth" enterkeyhint="go"') + cta('addgo', 'Add and measure'); },
-  more() { const f = floorOf(pop.id), n = c.notSentBack(f).length; return head('Project', esc(f.name), n ? `${plural(n, 'reading')} not confirmed by the laptop.` : 'The laptop has every reading.') + cta('send', 'Send to laptop', '', `data-id="${esc(f.uid)}"`) + cta('remove', 'Remove from this phone', 'ghost next', `data-id="${esc(f.uid)}"`); },
+  more() { const f = floorOf(pop.id), n = c.notSentBack(f).length; return head('Project', esc(f.name), n ? `${plural(n, 'reading')} not confirmed by the laptop.` : 'The laptop has every reading.') + cta('laptop', 'Send to laptop', '', `data-id="${esc(f.uid)}"`) + cta('remove', 'Remove from this phone', 'ghost next', `data-id="${esc(f.uid)}"`); },
 };
 const NO = { signal: "Couldn't reach the server. Try again with a signal.", none: "That code isn't right, or it ran out. Ask for a new one.", used: 'That code was already used. Ask for a new one.', refused: "They didn't let this phone in. Ask for a new code.", unsafe: "Something didn't match, so nothing was shared. Ask for a new code." };
 const cells = v => [0, 1, 2, -1, 3, 4, 5].map(i => (i < 0 ? '<em></em>' : `<i class="${i === v.length ? 'at' : ''}">${v[i] || ''}</i>`)).join('');
@@ -627,7 +712,7 @@ const actions = {
   no() { const f = dialog?.no; dialog = null; f ? f() : render(); },
   yes() { const f = dialog.yes; dialog = null; f ? f() : render(); },
   x: closePop,
-  pill() { openPop(team?.state === state ? 'sync' : 'share'); },
+  pill() { openPop(crew()?.state === state ? 'sync' : 'share'); },
   home() { if (team && !team.state) { team.close(); team = null; } state = null; go('home'); },
   floor(x) {
     if (x.id) { state = floorOf(x.id); openTeam(); }
@@ -688,7 +773,10 @@ const actions = {
     if (code && pop === at) enterJob(t.cleanCode(code));
   },
   share() { openPop('share'); },
-  sharego() { const saved = { code: t.newCode() }; put(TEAM + state.uid, saved); team = startTeam(state, saved); render(); },
+  sharego() {
+    if (team) { team.saved.solo = false; put(TEAM + state.uid, team.saved); return render(); }  // already on the server for the laptop
+    const saved = { code: t.newCode() }; put(TEAM + state.uid, saved); team = startTeam(state, saved); render();
+  },
   async invite() {
     const at = team; making = true; pop.err = ''; render();
     try { const i = await inv.makeCode(); if (team === at) { i.made = at.now(); put(INVITE + at.state.uid, i); } else inv.tidy(i); } catch (e) { if (pop) { pop.err = e.message === 'No free code' ? "Short codes aren't switched on for this server yet. Send the full code instead." : "Couldn't reach the server. Try again when you have a signal."; pop.full = true; } }
@@ -778,6 +866,24 @@ const actions = {
   sound() { put(KEY + 'sound', !soundOn()); wakeSound(); play(true); render(); },
   still() { put(KEY + 'still', !still()); render(); },
   async sample() { try { load(await (await fetch('sample.json')).json()); } catch (e) { ask('The sample would not load', e.message); } },
+  // ---- the laptop ----
+  laptop(x) { if (x?.id) actions.floor(x); if (HOST) openPop('laptop'); else actions.send({}); },
+  done() { if (!HOST) actions.send({}); else if (linked() && team) sendDone(); else openPop('laptop'); },
+  donego() { sendDone(); },
+  deskretry() { desk.retry(); team?.link?.retry?.(); team?.kick(0); render(); },
+  link() { openPop('link', { back: pop?.name }); },
+  showcode() { pop.code = !pop.code; render(); },
+  linkgo() {
+    const typed = $('deskcode').value, code = t.cleanCode(typed);
+    pop.typed = typed;
+    if (!code) return fail("That code isn't right. It has 25 letters and numbers.");
+    document.activeElement?.blur();
+    desk?.close(); desk = startDesk({ code }); Object.assign(pop, { err: '', asked: Date.now() });
+    setTimeout(() => { if (pop?.name === 'link' && !linked()) refresh(); }, 6100);
+    render();
+  },
+  unlink() { ask('Unlink this phone?', 'Finished floors stop going to the laptop by themselves. Everything on this phone and on the laptop stays.', 'Unlink', () => { desk.close(); desk = null; localStorage.removeItem(DESK); closePop(); }); },
+  fetch(x) { desk.want(x.id); render(); },
   async send(x) {
     const f = floorOf(x.id), name = c.fileName(f), file = new File([JSON.stringify(c.toLaptop(f))], name, { type: 'application/json' });
     let sent = false;
@@ -810,7 +916,7 @@ function enterJob(code) {
   setTimeout(() => { if (pop?.name === 'join') refresh(); }, 6100);
   render();
 }
-function renamed() { if (team) { team.me.name = user().name; team.beat = 0; team.kick(0); } }
+function renamed() { if (desk) { desk.me.name = user().name; desk.met = false; desk.kick(0); } if (team) { team.me.name = user().name; team.beat = 0; team.kick(0); } }
 function load(msg) {
   c.check(msg);
   const have = floorOf(msg.floor), { state: s, older } = c.openOnPhone(have, msg);
@@ -826,20 +932,22 @@ function paintUndo() {
   $('saved').classList.toggle('on', !!on); $('saved').inert = !on;
   if (on) fill($('saved'), `<span class="tickmark">${ICON.check}</span><b>${undo.text}</b><span>${esc(undo.note)}</span>${btn('undo', 'Undo', 'link')}`);
 }
+// Where the numbers of a floor nobody else is on have got to: the laptop, the server, or only this phone.
+const soloAt = () => { const a = desk?.saved.asks[state.uid]; return !a || !linked() || c.notSentBack(state).length && a.got ? '' : a.got ? 'got' : a.sent && team?.state === state && !team.unsent() ? 'sent' : ''; };
 function paintPill() {
   const e = $('sync'), q = team?.state === state && team?.asked()[0], n = team?.state === state ? team.unsent() : 0;
   const [cls, text, act] = caller && team?.state === state && ui.screen !== 'floor' && !pop ? ['hail', `${caller.name} wants to join`, 'share'] : q && (measuring() || ui.screen === 'list') ? ['hail', `${q.name} asks`, 'asked'] : opened && measuring() ? ['hail', `${roomName(opened.room)} is free`, 'freed']
-    : team?.state !== state || !team ? ['', 'On this phone', 'pill'] : !team.up ? ['off', n ? `No signal · ${n} saved here` : 'No signal', 'pill'] : team.saved.leaving || n ? ['busy', n ? `Sending ${n}` : 'Syncing', 'pill'] : ['', 'Shared', 'pill'];
+    : crew()?.state !== state ? ['', { got: 'On your laptop', sent: 'On the server' }[soloAt()] || 'On this phone', soloAt() ? 'laptop' : 'pill'] : !team.up ? ['off', n ? `No signal · ${n} saved here` : 'No signal', 'pill'] : team.saved.leaving || n ? ['busy', n ? `Sending ${n}` : 'Syncing', 'pill'] : ['', 'Shared', 'pill'];
   e.className = 'sync pillg ' + cls; e.dataset.act = act; if ($('synct').textContent !== text) $('synct').textContent = text;
   if (q && act === 'asked') e.setAttribute('aria-label', `${q.name} asks for ${roomName(q.room)}`); else e.removeAttribute('aria-label');
 }
-const OLD = { share: 'share', sync: 'sync', settings: 'settings' };  // screens in the live app that are pop-ups here
+const OLD = { share: 'share', sync: 'sync', settings: 'settings', link: 'link', laptop: 'laptop' };  // screens in the live app that are pop-ups here
 function render() {
   if (!state && ui.screen !== 'home' || ui.screen === 'user' || ui.screen === 'join' || !user()) { if (user() || !state) ui = { screen: 'home' }; }
   if (OLD[ui.screen]) { pop ||= { name: OLD[ui.screen] }; ui = { screen: 'floor', uid: state.uid, room: ui.room }; }
   if (ui.screen === 'add') ui = { ...ui, screen: 'list', one: true };
   if (ui.screen === 'list' && !ui.one) ui = { screen: 'floor', uid: state.uid, tab: 'rooms' };
-  if (pop && (['share', 'sync', 'settings', 'add'].includes(pop.name) && !state || pop.name === 'sync' && !team || pop.name === 'more' && !floorOf(pop.id))) pop = null;
+  if (pop && (['share', 'sync', 'settings', 'add', 'laptop'].includes(pop.name) && !state || pop.name === 'sync' && !crew() || pop.name === 'more' && !floorOf(pop.id))) pop = null;
   if (state) state.drafts ||= {};
   if (ui.room && !state?.rooms[ui.room]) ui.room = null;
   if (measuring() && !shown(ui.room || null).includes(ui.shot)) ui = { screen: 'floor', uid: state.uid };
@@ -887,7 +995,7 @@ document.addEventListener('change', async e => {
 });
 document.addEventListener('keydown', e => {  // a real keyboard works too, and so does a laser that types
   if (e.key === 'Escape' && (dialog || pop)) return dialog ? actions.no() : closePop();
-  if (e.key === 'Enter' && ['who', 'code', 'newname'].includes(e.target.id)) { e.preventDefault(); return actions[{ who: 'saveuser', code: 'joingo', newname: 'addgo' }[e.target.id]](); }
+  if (e.key === 'Enter' && ['who', 'code', 'newname', 'deskcode'].includes(e.target.id)) { e.preventDefault(); return actions[{ who: 'saveuser', code: 'joingo', newname: 'addgo', deskcode: 'linkgo' }[e.target.id]](); }
   if (!measuring() || dialog || pop || ui.tab || e.metaKey || e.ctrlKey || e.altKey) return;
   const before = ui.screen === 'shot' && { ...draft(ui.shot) };
   if (laserKey(e, () => { if (typed && typed.id === ui.shot) { Object.assign(draft(ui.shot), typed.was); saveFloor(); render(); } })) return e.preventDefault();
@@ -902,8 +1010,9 @@ let typed = null;  // the last key a person typed, in case it turns out to be a 
 // Pick up exactly where the app was closed.
 const old = read(KEY + 'ui');
 if (old && old.uid) { state = read(FLOOR + old.uid); if (state) ui = old; }
+if (HOST && read(DESK)?.code) desk = startDesk(read(DESK));
 openTeam(); render(); g.relayout();
-setInterval(() => { if (team && !measuring() && !dialog && !undoing()) refresh(); }, 60000);  // keeps "seen 3 min ago" true
+setInterval(() => { if ((team || desk) && !measuring() && !dialog && !undoing()) refresh(); }, 60000);  // keeps "seen 3 min ago" true
 navigator.storage?.persist?.().catch(() => {});
 
 async function setUpOffline() {
